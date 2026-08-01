@@ -26,19 +26,27 @@ The payment rail is deliberately quarantined behind an interface: swapping the c
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│ ① Agent (OpenAI)        rail-blind — placeholder this round  │
+│ ① Agent (rail-blind)    Renewal Agent — decides renew /      │
+│                         renegotiate / retry / pause /        │
+│                         cancel / escalate over pure facts    │
 ├─────────────────────────────────────────────────────────────┤
 │ ② Domain                SubscriptionTerms + state machine    │  ← the core asset
 │                         (rail-agnostic, no vendor concepts)  │
 ├─────────────────────────────────────────────────────────────┤
 │ ③ Ledger                scheduler (sole charge initiator),   │
-│                         charge ledger, self-enforced caps    │
+│                         charge ledger, decision log,         │
+│                         self-enforced caps                   │
+├─────────────────────────────────────────────────────────────┤
+│    Warden               orchestrates ①↔③: facts → agent →   │
+│                         enforce authorization boundaries     │
 ├─────────────────────────────────────────────────────────────┤
 │ ④ PaymentRail (adapter) Mock Rail  |  Prava CLI  |  Chain…   │  ← pluggable
 └─────────────────────────────────────────────────────────────┘
-   dependency direction:  app → ledger → domain,  ledger → rail interface
+   dependency: warden → agent + ledger → domain,  ledger → rail interface
+   the agent NEVER imports a rail; the ledger NEVER imports a vendor adapter
 ```
 
+- **The agent decides; the Warden enforces; the scheduler charges.** Three separated responsibilities — no single component both decides *and* moves money.
 - **Charges are *always* initiated by the scheduler** (keeper model). Even a "charge now" button only enqueues a job the scheduler consumes.
 - **State is an explicit enum**, never a boolean.
 - **Every charge records `authorizedAmount` and `chargedAmount`** (plus their variance) — the seed of a reconciliation layer.
@@ -66,6 +74,31 @@ pending ──approve──▶ active ──┬── charge_failed (retries spe
 - `past_due` — a period exhausted its retries → needs human/renegotiation attention
 - `cancelled` — terminated (reachable from any non-terminal state)
 - `expired` — `maxPeriods` reached or the authorization window closed
+
+---
+
+## The renewal decision — agent decides, Warden enforces
+
+This is what makes Subscription Warden an *agent*, not a cron job. When a period comes due (or a merchant sends a new quote), a **rail-blind Renewal Agent** looks at the facts and recommends one of six actions:
+
+`renew` · `renegotiate` · `retry` · `pause` · `cancel` · `escalate`
+
+The agent sees only rail-agnostic facts — **quote amount, authorized amount, cumulative spent, periods used / max periods, subscription state, and failure history**. It contains **no card, token, CVV, passkey or key**, and it **never calls a rail or touches the ledger** — it only returns a decision plus a reason.
+
+The **Warden** then turns that recommendation into safe action. Regardless of what the agent said, the Warden independently enforces the deterministic **authorization boundaries**:
+
+- **merchant scope** — the quote's merchant must match the authorized merchant,
+- **single-period cap** — never charge more than the authorized per-period amount,
+- **maxPeriods** — never exceed the authorized number of periods,
+- **maxTotalAmount** — projected cumulative spend must stay under the cap,
+- **idempotency** — enforced downstream by the scheduler's reference scheme.
+
+A `renew` that would breach any boundary is **vetoed** by the Warden — the agent cannot authorize an over-limit charge. Only an approved `renew` lets the scheduler proceed to charge.
+
+**Default agent is the offline `DeterministicPolicyAgent`** — same facts always produce the same decision, no network, fully reproducible. An **OpenAI-backed agent is opt-in** (`RENEWAL_AGENT=openai` + `OPENAI_API_KEY`) and is **never** used by tests or demos.
+
+### Agent decision log
+Every decision is written to an auditable log with its **reason and the input facts** — so a human can see *why* the agent chose as it did. The log is scrubbed before persistence: any field that looks like a card / token / CVV / passkey / key is redacted, while the legitimate authorization facts (amounts, merchant, counts) are kept.
 
 ---
 
@@ -110,15 +143,22 @@ npm run demo         # end-to-end on the Mock Rail (default) — no external acc
 ### Demo commands
 
 ```bash
-npm run demo                 # RAIL_MODE defaults to "mock": full loop, fully reproducible
+npm run demo                 # RAIL_MODE defaults to "mock": agent RENEW → charge → paid → success
+npm run demo:renegotiate     # merchant raises the price → agent RENEGOTIATE → no charge, 0 rail/merchant calls
 DEMO_AMOUNT=1.13 npm run demo  # force a declined period
 DEMO_AMOUNT=1.99 npm run demo  # force a timeout (unknown-outcome) period
 
-npm run test                 # state-machine + adapter + acceptance tests
+npm run test                 # state-machine + agent + portability + adapter + acceptance
+npm run test:agent           # policy decisions, decision-log redaction, portability (no network)
 npm run check:isolation      # asserts no vendor name leaks outside the rail adapter
 ```
 
-`npm run demo` prints the created subscription, the scheduler picking up period 0, the merchant outcome, and the final ledger record.
+`npm run demo` prints the agent's renewal decision, the Warden approving it, the scheduler picking up period 0, the merchant outcome, the decision log, and the final ledger record.
+
+### The two agent demos
+
+- **`npm run demo`** — a 1.00 USD quote matches the 1.00 USD authorization. The agent decides **RENEW**, the Warden approves, the scheduler charges, the Mock Merchant pays, the ledger records `success`.
+- **`npm run demo:renegotiate`** — the merchant raises the price to 1.20 USD against a 1.00 USD authorization. The agent decides **RENEGOTIATE**, the Warden creates **no charge job**, and the rail/merchant are contacted **zero times** (asserted in the run).
 
 ### The three scenarios
 
@@ -170,7 +210,8 @@ Every attempt writes a record: `authorizedAmount`, `chargedAmount`, **`variance`
 
 ## Current limitations
 
-- The **AI/agent layer (①)** is a placeholder — terms are hardcoded in the demo, not yet generated from natural language.
+- The **agent (①)** makes renewal *decisions*, but the **terms themselves are still hardcoded** in the demo — turning a natural-language request into `SubscriptionTerms` is future work. The default agent is a deterministic policy; the OpenAI agent is opt-in and untested against the live API here.
+- **Renegotiation stops at the decision.** The agent flags `renegotiate`; actually minting a new authorization version is not yet wired end-to-end.
 - **No UI** yet — the flow runs from the CLI. (`app/` is reserved.)
 - **Single user, single currency (USD)**, JSON-file persistence — deliberate 48h scoping, not production storage.
 - A **real Prava Live charge** has not been executed end-to-end; it requires a real card and a browser passkey approval on an operator's machine.
@@ -178,10 +219,11 @@ Every attempt writes a record: `authorizedAmount`, `chargedAmount`, **`variance`
 
 ## Next steps
 
-- Wire up the **agent layer**: turn a natural-language request into `SubscriptionTerms`, and add renegotiation when a subscription hits `past_due`.
+- **Terms generation**: turn a natural-language request into `SubscriptionTerms` (the input side of the agent layer).
+- **Close the renegotiation loop**: on a `renegotiate` decision, create a new authorization version and cancel the old one.
 - Execute and screen-record a **real Prava Live** mandate + charge with a real card.
-- Add the **on-chain rail adapter** (the reason the rail is quarantined) and confirm the swap is a one-directory change.
-- Build the **reconciliation layer** on top of the recorded variance, and a UI over the ledger.
+- Add the **on-chain rail adapter** (the reason the rail is quarantined) and confirm the swap is a one-directory change — the portability test already guards this.
+- Build the **reconciliation layer** on top of the recorded variance, and a UI over the ledger and decision log.
 
 ---
 
@@ -189,16 +231,18 @@ Every attempt writes a record: `authorizedAmount`, `chargedAmount`, **`variance`
 
 ```
 src/
-  agent/          ① placeholder (no rail imports allowed)
+  agent/          ① rail-blind Renewal Agent (policy default, OpenAI optional)
   domain/         ② SubscriptionTerms, money, state machine
-  ledger/         ③ scheduler, charge ledger, self-enforced caps
+  ledger/         ③ scheduler, charge ledger, decision log, self-enforced caps
+  warden/         orchestrator: facts → agent → enforce authorization boundaries
   rails/
     index.ts        PaymentRail interface + rail-agnostic error codes
     factory.ts      createRail(RAIL_MODE)
     checkout.ts     shared merchant-checkout submission
     mock/           Mock Rail
     prava/          Prava CLI adapter (the only place the vendor name lives)
-scripts/          demo, demo:resume, mock-merchant, acceptance tests
+scripts/          demo, demo:renegotiate, demo:resume, mock-merchant,
+                  acceptance + portability tests
 ```
 
 Design notes and the rail capability comparison live in [`SPEC.md`](SPEC.md) and [`RAIL_COMPARISON.md`](RAIL_COMPARISON.md).

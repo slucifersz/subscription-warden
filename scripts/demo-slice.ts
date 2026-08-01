@@ -20,12 +20,15 @@
  */
 import { randomUUID } from 'node:crypto';
 import { createRail } from '../src/rails/factory.ts';
+import { createRenewalAgent } from '../src/agent/index.ts';
+import { Warden } from '../src/warden/warden.ts';
 import { Store } from '../src/ledger/store.ts';
 import type { SubscriptionTerms } from '../src/domain/terms.ts';
 import {
   DEFAULT_CHECKOUT_PORT,
   checkoutUrlFor,
   ensureActive,
+  printDecisions,
   printLedger,
   runChargeCycle,
   spawnMockMerchant,
@@ -80,15 +83,33 @@ async function main(): Promise<void> {
     return;
   }
 
-  // 3. synchronous rail (mock): activate and run the full loop right away
+  // 3. synchronous rail (mock): activate the authorization
   await ensureActive(store, rail, terms.subscriptionId, (m) => console.log(`[slice] ${m}`));
 
+  // 4. renewal decision — the rail-blind agent decides, the Warden enforces
+  //    the authorization boundaries. A merchant quote arrives for this period.
+  const agent = createRenewalAgent(); // deterministic policy by default
+  const warden = new Warden(store, agent);
+  const quote = { amount: AMOUNT, currency: terms.currency, merchantName: terms.merchantName };
+  console.log(`[warden] merchant quote for this period: ${quote.amount} ${quote.currency}`);
+  const outcome = await warden.evaluateRenewal(terms.subscriptionId, quote);
+  console.log(`[agent:${agent.mode}] decision: ${outcome.decision.toUpperCase()} — ${outcome.reason}`);
+
+  if (!outcome.approved) {
+    console.log(`[warden] charge NOT approved (decision=${outcome.decision}); no job will be created`);
+    printDecisions(store, terms.subscriptionId);
+    process.exit(0);
+  }
+  console.log(`[warden] approved — handing off to the scheduler (the only charge initiator)`);
+
+  // 5. the scheduler charges the approved period
   const merchant = await spawnMockMerchant(DEFAULT_CHECKOUT_PORT);
   const record = await runChargeCycle(store, rail, terms.subscriptionId, {
     tickMs: 2000,
     retryDelaysMs: [3_000, 5_000, 8_000],
     log: (m) => console.log(`[scheduler] ${m}`),
   });
+  printDecisions(store, terms.subscriptionId);
   printLedger(store, terms.subscriptionId);
   merchant.kill();
   console.log(`[slice] outcome: ${record?.status ?? 'timeout'}`);

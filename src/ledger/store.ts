@@ -41,13 +41,36 @@ export interface ChargeJob {
   unknownReplays?: number;
 }
 
+/**
+ * Auditable record of a renewal-agent decision. Facts are stored so a human
+ * can see WHY the agent decided as it did. It is a hard invariant that no
+ * card, token, CVV, passkey or key is ever written here — `logDecision`
+ * scrubs the facts before persisting (see SECRET_KEY_RE).
+ */
+export interface DecisionRecord {
+  subscriptionId: string;
+  decision: string;               // agent's RenewalDecision (kept as string — no agent import)
+  reason: string;
+  approved: boolean;              // whether the Warden let a charge proceed
+  hardConstraint: string | null;  // which authorization boundary blocked it, if any
+  agentMode: string;
+  facts: Record<string, unknown>; // scrubbed of any secret-looking field
+  createdAt: string;
+}
+
 interface StoreShape {
   subscriptions: Record<string, SubscriptionRow>;
   charges: ChargeRecord[];
   jobs: ChargeJob[];
+  decisions: DecisionRecord[];
 }
 
-const EMPTY: StoreShape = { subscriptions: {}, charges: [], jobs: [] };
+const EMPTY: StoreShape = { subscriptions: {}, charges: [], jobs: [], decisions: [] };
+
+/** Any fact key matching this is redacted before a decision is persisted.
+ *  Deliberately does NOT match "authorized*" — those amounts/merchant are
+ *  legitimate, non-secret facts we want in the audit trail. */
+const SECRET_KEY_RE = /(token|cvv|passkey|card|secret|cryptogram|credential|cookie|password|api[_-]?key|private[_-]?key)/i;
 
 export class Store {
   private data: StoreShape;
@@ -151,6 +174,21 @@ export class Store {
     );
   }
 
+  // ---- agent decision log ----
+
+  /** Persist a renewal decision, scrubbing any secret-looking fact first. */
+  logDecision(rec: Omit<DecisionRecord, 'facts'> & { facts: Record<string, unknown> }): DecisionRecord {
+    const scrubbed = scrubSecrets(rec.facts);
+    const stored: DecisionRecord = { ...rec, facts: scrubbed };
+    this.data.decisions.push(stored);
+    this.persist();
+    return stored;
+  }
+
+  decisionsFor(subscriptionId: string): DecisionRecord[] {
+    return this.data.decisions.filter((d) => d.subscriptionId === subscriptionId);
+  }
+
   // ---- job queue ----
 
   enqueueJob(job: ChargeJob): void {
@@ -169,4 +207,21 @@ export class Store {
     if (due.length > 0) this.persist();
     return due;
   }
+}
+
+/** Deep-copy an object, dropping any key that looks like a secret. Defensive:
+ *  the agent never sees a credential, but the decision log must never leak one
+ *  even if a caller mistakenly hands one in. */
+function scrubSecrets(obj: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (SECRET_KEY_RE.test(k)) {
+      out[k] = '[REDACTED]';
+      continue;
+    }
+    out[k] = v && typeof v === 'object' && !Array.isArray(v)
+      ? scrubSecrets(v as Record<string, unknown>)
+      : v;
+  }
+  return out;
 }

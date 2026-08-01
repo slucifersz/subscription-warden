@@ -104,3 +104,10 @@ export function printLedger(store: Store, subscriptionId: string): void {
   }
   console.log(`subscription state: ${store.getSubscription(subscriptionId).state}`);
 }
+
+export function printDecisions(store: Store, subscriptionId: string): void {
+  console.log(`\n---- agent decision log for ${subscriptionId} ----`);
+  for (const d of store.decisionsFor(subscriptionId)) {
+    console.log(JSON.stringify(d, null, 2));
+  }
+}
