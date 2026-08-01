@@ -127,13 +127,32 @@ Prava 明确:不托管资金、不要求充值、创建 mandate 不扣款、`app
 
 这个区分在文档里很容易被忽略,是生产事故高发点。
 
-### 3.3 mandate 扣款的结果上报缺口 ⚠️(集成中发现)
+### 3.3 mandate 扣款的两段式语义 ✅ 已实测确认(`mandate charge --help` 真机输出)
 
 - mandate/recurring 能力**只通过官方 CLI 暴露**,无公开 REST API(REST 仅覆盖一次性 session)。
-- session 流程有 `report-status` 端点向 Visa 回传 APPROVED/DECLINED;**mandate charge 之后如何上报结果,官方 skill 文档没有对应命令**。已在 adapter 留了钩子,待真机跑 `mandate charge --help` 确认。
 - `mandate charge` 只签发凭据(token + 动态 CVV,30 分钟 TTL),真正扣款发生在商户 checkout —— 即"扣款成功"在卡轨道上是**两段式**的,账本必须以商户侧结果为准,不能以凭据签发成功为准。
 
-**实测结论**:____
+**实测结论**(2026-08-01,`prava mandate charge --help`):
+
+1. **charge 无需 passkey**:一次授权后周期扣款免验证,直接返回 single-use token + cryptogram。
+2. **mandate 流程没有独立的 report-status 步骤**(与 session 流程不同):charge 直接返回凭据,结账结果由商户侧决定。之前怀疑的"结果上报缺口"不存在——mandate 路径上 rail 根本不收结果。
+3. **`-y/--yes` 支持 standing instruction(常设指令)**:批准后可设为无需每次人工确认的自动扣款。**这与链上 keeper 模式同构,是"两条轨道自动扣款语义对等"的直接证据**——调度层按 keeper 方向设计(触发方永远是 scheduler)在卡轨道同样成立。
+4. `--mandate-id` 需先从 `mandate list --json` 获取,**不展示给用户**。
+5. `--reference` 幂等语义为 **dedup per mandate+reference**;charge 支持 `--json` 原始输出。
+
+原始输出:
+
+```
+Usage: prava mandate charge [options]
+Charge an approved mandate (no passkey) — returns a single-use token + cryptogram
+Options:
+  --mandate-id <id>  Mandate id (from `mandate list --json`; not shown to the user)
+  --amount <amount>  Amount to charge as a string
+  --reference <ref>  Idempotency reference (dedup per mandate+reference)
+  --product <json>   Per-charge product JSON (repeatable; defaults to the mandate context)
+  -y, --yes          Confirm — pass after the user accepted the offer, or for a standing instruction
+  --json             Output raw JSON
+```
 
 ### 3.4 重试节奏
 

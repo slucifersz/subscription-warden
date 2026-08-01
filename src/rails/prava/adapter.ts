@@ -129,6 +129,7 @@ export class PravaAdapter implements PaymentRail {
       '--amount', params.amount,
       '--reference', params.reference,
       '-y',
+      '--json',
     ], 120_000);
 
     if (res.code !== 0) {
