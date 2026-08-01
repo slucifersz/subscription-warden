@@ -109,14 +109,22 @@ Because the rail is pluggable, the same scheduler → charge → ledger loop run
 ### Mock Rail — `src/rails/mock/`
 No external calls. Authorizations activate instantly; charges mint fake credentials and submit them to the Mock Merchant. This makes the **entire loop run unattended and reproducibly** — it's the default for the demo.
 
-### Prava Adapter — `src/rails/prava/`
+### Prava CLI Adapter (Live) — `src/rails/prava/`
 Wraps the official **Prava CLI** (`@prava-sdk/cli`). The mandate/recurring surface is CLI-only (local Ed25519 keypair via `prava setup`, no API key). Responsibilities:
 - create a **monthly mandate** (`--frequency monthly --scope listed`),
 - parse the asynchronous **approval session** from CLI output (URL and/or `session` id, on stdout *or* stderr, ANSI-tolerant),
 - **persist the pending authorization** (approval URL + session id) so approval can happen out-of-band,
 - **resume** after passkey approval: poll → list → match the mandate by terms → charge → merchant checkout.
 
-Prava issues *single-use card credentials*, not a settled charge — see the two-legged flow below.
+This path is **Live-only** (no sandbox for the CLI). It issues *single-use card credentials*, not a settled charge — see the two-legged flow below.
+
+### Prava Sandbox Adapter (REST) — `src/rails/prava-sandbox/`
+Talks to the **Sandbox REST API** (`https://sandbox.api.prava.space`) with an `sk_test_` bearer key — **test credentials, no real card, no real funds**. Every endpoint was verified against the official docs before coding (see [`docs/PRAVA_SANDBOX_IMPLEMENTATION.md`](docs/PRAVA_SANDBOX_IMPLEMENTATION.md)):
+- `createAuthorization` → `POST /v1/sessions` with a `mandate_setup` block → returns the approval URL + session id (pending),
+- `waitForActivation` → `GET /v1/mandates` → match the row by terms → mandate id,
+- `charge` → `POST /v1/mandates/{id}/charge` → mint test credentials → submit to the Mock Merchant.
+
+All network access is behind an injectable client, so its tests run **fully offline**. It only makes real calls when `RAIL_SANDBOX_SECRET_KEY` is set — otherwise the demo prints its blocker and exits without any call.
 
 ### Mock Merchant — `scripts/mock-merchant.ts`
 A standalone HTTP checkout endpoint standing in for the merchant's own cashier (Prava's sandbox ships no test merchant). It's the **receiving end** that turns credentials into an outcome, and it simulates all three by the cent value:
@@ -148,8 +156,12 @@ npm run demo:renegotiate     # merchant raises the price → agent RENEGOTIATE �
 DEMO_AMOUNT=1.13 npm run demo  # force a declined period
 DEMO_AMOUNT=1.99 npm run demo  # force a timeout (unknown-outcome) period
 
-npm run test                 # state-machine + agent + portability + adapter + acceptance
+npm run demo:prava-sandbox   # create a REAL sandbox authorization — only if RAIL_SANDBOX_SECRET_KEY is set
+npm run demo:prava-sandbox:resume -- --subscription <id>   # after browser approval: charge + settle
+
+npm run test                 # state + agent + portability + adapter + sandbox + acceptance
 npm run test:agent           # policy decisions, decision-log redaction, portability (no network)
+npm run test:prava-sandbox   # sandbox adapter against a stub REST client (no network)
 npm run check:isolation      # asserts no vendor name leaks outside the rail adapter
 ```
 
@@ -198,11 +210,24 @@ Every attempt writes a record: `authorizedAmount`, `chargedAmount`, **`variance`
 - **Pending persistence** — the approval URL and session id are saved so the passkey approval can happen out-of-band.
 - **Resume support** — after approval: poll → list → match the mandate by its terms → mint credentials → merchant checkout → ledger.
 
-**Why the demo defaults to Mock Rail:** the Prava CLI (mandate flow) is **Live-only** — it has no sandbox, and `collect.prava.space` requires a **real card**. To keep the hackathon demo stable and reproducible for judges, the default end-to-end run uses the Mock Rail. The Prava path is real code, exercised by adapter tests against a faked CLI runner, and runnable live with a real card + browser passkey.
+**Three rail modes** (`RAIL_MODE`):
+
+| Mode | Meaning | Real calls? |
+|---|---|---|
+| `mock` (default) | fully offline loop against the Mock Merchant | none |
+| `prava` | Prava **CLI Live** path (real card + passkey) | Live |
+| `prava-sandbox` | Prava **Sandbox REST** path (test credentials, no funds) | Sandbox only, and only when `RAIL_SANDBOX_SECRET_KEY` is set |
+
+**Why the demo defaults to Mock Rail:** the CLI mandate flow is **Live-only**, and the sandbox path needs a `sk_test_` key plus a **real passkey (WebAuthn)** that can't be automated. To keep the hackathon demo stable and reproducible for judges, the default end-to-end run uses the Mock Rail. Both Prava paths are real code, exercised by adapter tests against injected stubs (no network), and runnable by an operator with the right credentials.
+
+**Prava Sandbox (this round):** the sandbox is real and self-serve; the adapter maps 1:1 onto the **verified** REST endpoints and its tests pass offline. A real sandbox run is **blocked** only by operator/manual steps — a `sk_test_` key and a human passkey approval — never faked. Details and the full `BLOCKED BY` list are in [`docs/PRAVA_SANDBOX_IMPLEMENTATION.md`](docs/PRAVA_SANDBOX_IMPLEMENTATION.md).
 
 **What we do _not_ claim:**
 - We do **not** claim a completed **Prava Live charge**.
+- We do **not** claim a completed **Prava Sandbox charge** (no key/passkey exercised here).
 - We do **not** claim a **real merchant received funds**.
+
+**Real vs Mock boundary (sandbox path):** *real* = agent, Warden, scheduler, ledger, and the Prava **sandbox** authorization + credential; *mock* = the merchant acquirer/processor (`scripts/mock-merchant.ts`). No real card, no real funds.
 
 **On the test-card failure:** the Prava CLI is Live-only and sandbox test cards cannot be used against `collect.prava.space`. This is **not** a regional restriction — it's simply that there's no sandbox for the mandate flow, so test cards don't apply to a production collection endpoint.
 
@@ -240,9 +265,11 @@ src/
     factory.ts      createRail(RAIL_MODE)
     checkout.ts     shared merchant-checkout submission
     mock/           Mock Rail
-    prava/          Prava CLI adapter (the only place the vendor name lives)
-scripts/          demo, demo:renegotiate, demo:resume, mock-merchant,
-                  acceptance + portability tests
+    prava/          Prava CLI adapter — Live (vendor name allowed here)
+    prava-sandbox/  Prava Sandbox REST adapter (vendor name allowed here)
+scripts/          demo, demo:renegotiate, demo:resume, demo:prava-sandbox(+:resume),
+                  mock-merchant, acceptance + portability tests
+docs/             PRAVA_SANDBOX_IMPLEMENTATION.md (verified endpoints + BLOCKED BY)
 ```
 
 Design notes and the rail capability comparison live in [`SPEC.md`](SPEC.md) and [`RAIL_COMPARISON.md`](RAIL_COMPARISON.md).
