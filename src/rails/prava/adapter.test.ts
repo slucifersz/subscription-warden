@@ -43,6 +43,7 @@ function makeAdapter(respond: (args: string[]) => CliResult) {
 }
 
 const ok = (stdout: string): CliResult => ({ code: 0, stdout, stderr: '' });
+const okErr = (stdout: string, stderr: string): CliResult => ({ code: 0, stdout, stderr });
 
 // ---- #4 + #5: create with NO mandate id in output → pending, not fatal ----
 {
@@ -68,6 +69,73 @@ const ok = (stdout: string): CliResult => ({ code: 0, stdout, stderr: '' });
   assert.equal(createArgs[createArgs.indexOf('--scope') + 1], 'listed', '#5: --scope listed');
   assert.ok(createArgs.includes('-y'), 'create is confirmed with -y');
   console.log('adapter: create without mandate id → pending_approval, args correct');
+}
+
+// ---- approval-session parsing: every shape the real CLI has produced ----
+{
+  // (a) collect URL on stdout, NO trailing slash before the query
+  {
+    const { adapter } = makeAdapter(() =>
+      ok('Mandate created. Approve here:\nhttps://collect.prava.space?session=ses_stdoutNoSlash'),
+    );
+    const r = await adapter.createAuthorization(TERMS);
+    assert.equal(r.approvalUrl, 'https://collect.prava.space?session=ses_stdoutNoSlash', 'URL in stdout, no slash');
+    assert.equal(r.sessionId, 'ses_stdoutNoSlash', 'session id recovered from stdout URL');
+    assert.equal(r.railAuthId, null);
+  }
+
+  // (b) collect URL on STDERR (CLI prints the prompt to stderr)
+  {
+    const { adapter } = makeAdapter(() =>
+      okErr('', 'Awaiting approval:\nhttps://collect.prava.space?session=ses_fromStderr\n'),
+    );
+    const r = await adapter.createAuthorization(TERMS);
+    assert.equal(r.approvalUrl, 'https://collect.prava.space?session=ses_fromStderr', 'URL parsed from stderr');
+    assert.equal(r.sessionId, 'ses_fromStderr', 'session id parsed from stderr URL');
+  }
+
+  // (c) collect URL WITH a trailing slash before the query
+  {
+    const { adapter } = makeAdapter(() =>
+      ok('https://collect.prava.space/?session=ses_withSlash'),
+    );
+    const r = await adapter.createAuthorization(TERMS);
+    assert.equal(r.approvalUrl, 'https://collect.prava.space/?session=ses_withSlash', 'URL with slash preserved');
+    assert.equal(r.sessionId, 'ses_withSlash', 'session id from slashed URL');
+  }
+
+  // (d) output wrapped in ANSI color codes → stripped before parsing
+  {
+    const { adapter } = makeAdapter(() =>
+      okErr('', '\x1B[36mApprove:\x1B[0m \x1B[4mhttps://collect.prava.space?session=ses_ansi123\x1B[0m\n'),
+    );
+    const r = await adapter.createAuthorization(TERMS);
+    assert.equal(r.approvalUrl, 'https://collect.prava.space?session=ses_ansi123', 'ANSI stripped from URL');
+    assert.ok(!/\x1B/.test(r.approvalUrl ?? ''), 'no escape chars leak into the URL');
+    assert.equal(r.sessionId, 'ses_ansi123');
+  }
+
+  // (e) only a session id in the output, no URL → rebuild the collect URL
+  {
+    const { adapter } = makeAdapter(() =>
+      ok('Mandate request created.\nSession: ses_onlyId789\nRun `mandate poll` next.'),
+    );
+    const r = await adapter.createAuthorization(TERMS);
+    assert.equal(r.sessionId, 'ses_onlyId789', 'session id parsed from bare text');
+    assert.equal(r.approvalUrl, 'https://collect.prava.space?session=ses_onlyId789', 'URL rebuilt from session id');
+  }
+
+  // (f) neither URL nor session id → explicit failure, not a fake pending
+  {
+    const { adapter } = makeAdapter(() => ok('Mandate request created. Await approval.'));
+    await assert.rejects(
+      () => adapter.createAuthorization(TERMS),
+      /no approval URL or session id/,
+      'must throw, not return a resumeless pending state',
+    );
+  }
+
+  console.log('adapter: approval-session parsing covers stdout/stderr/slash/ansi/session-only/none');
 }
 
 // ---- create WITH a mandate id (some CLI versions may return it) ----

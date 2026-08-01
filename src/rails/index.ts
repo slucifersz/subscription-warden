@@ -53,6 +53,7 @@ export interface PaymentRail {
   createAuthorization(terms: SubscriptionTerms): Promise<{
     railAuthId: string | null;
     approvalUrl?: string;      // present when the user must interact
+    sessionId?: string;        // approval session id — persisted so a pending auth can resume
     requiresUserAction: boolean;
   }>;
 

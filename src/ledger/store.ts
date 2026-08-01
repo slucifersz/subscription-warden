@@ -12,6 +12,7 @@ export interface SubscriptionRow {
   state: SubscriptionState;
   railAuthId: string | null;      // null while awaiting user approval on the rail
   approvalUrl: string | null;     // persisted so a pending approval can be resumed
+  sessionId: string | null;       // approval session id — resume needs it if the URL is lost
   railMode: string;               // which rail created it — resume must use the same one
   stateChangedAt: string;
 }
@@ -75,6 +76,7 @@ export class Store {
       state: 'pending',
       railAuthId: null,
       approvalUrl: null,
+      sessionId: null,
       railMode,
       stateChangedAt: new Date().toISOString(),
     };
@@ -100,6 +102,11 @@ export class Store {
 
   setApprovalUrl(id: string, approvalUrl: string): void {
     this.getSubscription(id).approvalUrl = approvalUrl;
+    this.persist();
+  }
+
+  setSessionId(id: string, sessionId: string): void {
+    this.getSubscription(id).sessionId = sessionId;
     this.persist();
   }
 

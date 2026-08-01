@@ -43,6 +43,19 @@ export function runPravaCli(args: string[], timeoutMs = 60_000): Promise<CliResu
   });
 }
 
+/** Strip ANSI escape sequences (colors, cursor moves) the CLI adds when it
+ *  detects a TTY, so parsing/regex never trips over them. */
+export function stripAnsi(text: string): string {
+  // CSI sequences (\x1B[ … final byte) + lone OSC/other escapes
+  return text.replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\x1B[@-Z\\-_]/g, '');
+}
+
+/** stdout + stderr merged and ANSI-stripped — the CLI splits messages across
+ *  both streams, so always parse the combination. */
+export function combinedOutput(result: CliResult): string {
+  return stripAnsi(`${result.stdout}\n${result.stderr}`);
+}
+
 /**
  * Parse CLI output that may be pure JSON, or JSON embedded in log lines.
  * Returns null when nothing parseable is found (callers fall back to regex
@@ -65,8 +78,8 @@ export function parseJsonLoose(text: string): unknown | null {
   return null;
 }
 
-/** First match of a pattern across stdout+stderr, or null. */
+/** First match of a pattern across stdout+stderr (ANSI-stripped), or null. */
 export function extract(result: CliResult, pattern: RegExp): string | null {
-  const m = pattern.exec(`${result.stdout}\n${result.stderr}`);
+  const m = pattern.exec(combinedOutput(result));
   return m ? (m[1] ?? m[0]) : null;
 }

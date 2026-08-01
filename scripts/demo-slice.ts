@@ -69,6 +69,7 @@ async function main(): Promise<void> {
   const auth = await rail.createAuthorization(terms);
   if (auth.railAuthId) store.setRailAuthId(terms.subscriptionId, auth.railAuthId);
   if (auth.approvalUrl) store.setApprovalUrl(terms.subscriptionId, auth.approvalUrl);
+  if (auth.sessionId) store.setSessionId(terms.subscriptionId, auth.sessionId);
 
   if (auth.requiresUserAction) {
     // asynchronous approval: no mandate id yet — that is NORMAL, not fatal.

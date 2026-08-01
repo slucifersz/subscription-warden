@@ -38,7 +38,10 @@ import type {
 import type { SubscriptionTerms } from '../../domain/terms.ts';
 import { toCents } from '../../domain/money.ts';
 import { submitToMerchantCheckout } from '../checkout.ts';
-import { extract, parseJsonLoose, runPravaCli, type CliResult } from './cli.ts';
+import { combinedOutput, extract, parseJsonLoose, runPravaCli, stripAnsi, type CliResult } from './cli.ts';
+
+/** Approval collection host for this rail. */
+const COLLECT_BASE = 'https://collect.prava.space';
 
 const VALID_FREQUENCIES = new Set(['one_time', 'weekly', 'monthly', 'yearly']);
 
@@ -79,6 +82,7 @@ export class PravaAdapter implements PaymentRail {
   async createAuthorization(terms: SubscriptionTerms): Promise<{
     railAuthId: string | null;
     approvalUrl?: string;
+    sessionId?: string;
     requiresUserAction: boolean;
   }> {
     if (!VALID_FREQUENCIES.has(terms.periodType)) {
@@ -110,20 +114,35 @@ export class PravaAdapter implements PaymentRail {
     // The mandate id usually does NOT exist yet at this point — it is only
     // assigned after the user's passkey approval. Missing id is the normal
     // pending_approval case, never an error.
-    const json = parseJsonLoose(res.stdout) as MandateRow | null;
+    //
+    // Parse over stdout+stderr, ANSI-stripped — the CLI splits the approval
+    // prompt across streams and colorizes it when attached to a TTY.
+    const merged = combinedOutput(res);
+    const json = parseJsonLoose(merged) as MandateRow | null;
     const railAuthId =
       (json && typeof json.id === 'string' && /^mnd_/.test(json.id) && json.id) ||
       extract(res, /\b(mnd_[A-Za-z0-9_-]+)\b/) ||
       null;
 
-    const approvalUrl =
-      (json && typeof json.approval_url === 'string' && json.approval_url) ||
-      (json && typeof json.approvalUrl === 'string' && json.approvalUrl) ||
-      extract(res, /(https?:\/\/\S*(?:approve|link|passkey|mandate)\S*)/i) ||
-      extract(res, /(https?:\/\/pay\.[^\s"']+)/i) ||
-      undefined;
+    const { approvalUrl, sessionId } = parseApprovalSession(merged, json);
 
-    return { railAuthId, approvalUrl, requiresUserAction: true };
+    // A pending authorization is only resumable if we captured a way back to
+    // it. If neither the URL nor the session id survived, do NOT report a
+    // healthy-looking pending state — fail loudly with redacted output.
+    if (!railAuthId && !approvalUrl && !sessionId) {
+      throw new Error(
+        'rail mandate created but no approval URL or session id could be parsed from its output.\n' +
+        `--- CLI stdout (redacted) ---\n${redactCliOutput(res.stdout)}\n` +
+        `--- CLI stderr (redacted) ---\n${redactCliOutput(res.stderr)}`,
+      );
+    }
+
+    return {
+      railAuthId,
+      approvalUrl: approvalUrl ?? undefined,
+      sessionId: sessionId ?? undefined,
+      requiresUserAction: true,
+    };
   }
 
   /**
@@ -270,6 +289,59 @@ function matchesTerms(row: MandateRow, terms: SubscriptionTerms, merchantUrl: st
 
 function normalizeUrl(url: string): string {
   return url.toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+}
+
+/**
+ * Recover the approval URL and session id from `mandate create` output.
+ * Tolerant of every shape the real CLI has produced:
+ *   - URL on stdout OR stderr, colorized (ANSI already stripped by caller)
+ *   - `collect.prava.space?session=…` and `collect.prava.space/?session=…`
+ *   - JSON output as well as human log lines
+ *   - only a session id present → rebuild the collect URL
+ *   - only a URL present → recover the session id from its query string
+ */
+function parseApprovalSession(
+  merged: string,
+  json: MandateRow | null,
+): { approvalUrl: string | null; sessionId: string | null } {
+  const jsonGet = (keys: string[]): string | null =>
+    json ? firstString(json as Record<string, unknown>, keys) : null;
+
+  let approvalUrl =
+    jsonGet(['approval_url', 'approvalUrl', 'checkout_url', 'checkoutUrl', 'collect_url', 'collectUrl', 'url']) ||
+    matchUrl(merged, /https?:\/\/collect\.prava\.space[^\s"'<>)\]]*/i) ||
+    matchUrl(merged, /https?:\/\/[^\s"'<>)\]]+/i) ||
+    null;
+
+  let sessionId =
+    jsonGet(['session_id', 'sessionId', 'session']) ||
+    (approvalUrl ? sessionFromUrl(approvalUrl) : null) ||
+    (/\b(ses_[A-Za-z0-9]+)/.exec(merged)?.[1] ?? null);
+
+  // URL missing but we know the session → rebuild a resumable link
+  if (!approvalUrl && sessionId) {
+    approvalUrl = `${COLLECT_BASE}?session=${sessionId}`;
+  }
+  return { approvalUrl, sessionId };
+}
+
+function matchUrl(text: string, re: RegExp): string | null {
+  const m = re.exec(text);
+  return m ? m[0].replace(/[.,;:]+$/, '') : null; // drop sentence punctuation
+}
+
+function sessionFromUrl(url: string): string | null {
+  return /[?&]session(?:_id)?=([^&\s"']+)/i.exec(url)?.[1] ?? null;
+}
+
+/** Mask anything secret-looking before printing CLI output in an error. */
+function redactCliOutput(text: string): string {
+  return stripAnsi(text)
+    .replace(/ses_[A-Za-z0-9]+/g, 'ses_[REDACTED]')
+    .replace(/mnd_[A-Za-z0-9_-]+/g, 'mnd_[REDACTED]')
+    .replace(/\b\d{12,19}\b/g, '[REDACTED_NUMBER]')
+    .trim()
+    .slice(0, 2000) || '(empty)';
 }
 
 /** Map rail-native mandate status text onto the rail-agnostic enum. */
