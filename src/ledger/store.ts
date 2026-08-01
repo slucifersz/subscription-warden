@@ -10,7 +10,9 @@ import { transition, type SubscriptionEvent, type SubscriptionState } from '../d
 export interface SubscriptionRow {
   terms: SubscriptionTerms;
   state: SubscriptionState;
-  railAuthId: string | null;
+  railAuthId: string | null;      // null while awaiting user approval on the rail
+  approvalUrl: string | null;     // persisted so a pending approval can be resumed
+  railMode: string;               // which rail created it — resume must use the same one
   stateChangedAt: string;
 }
 
@@ -64,7 +66,7 @@ export class Store {
 
   // ---- subscriptions ----
 
-  createSubscription(terms: SubscriptionTerms): SubscriptionRow {
+  createSubscription(terms: SubscriptionTerms, railMode: string): SubscriptionRow {
     if (this.data.subscriptions[terms.subscriptionId]) {
       throw new Error(`subscription ${terms.subscriptionId} already exists`);
     }
@@ -72,6 +74,8 @@ export class Store {
       terms,
       state: 'pending',
       railAuthId: null,
+      approvalUrl: null,
+      railMode,
       stateChangedAt: new Date().toISOString(),
     };
     this.data.subscriptions[terms.subscriptionId] = row;
@@ -91,6 +95,11 @@ export class Store {
 
   setRailAuthId(id: string, railAuthId: string): void {
     this.getSubscription(id).railAuthId = railAuthId;
+    this.persist();
+  }
+
+  setApprovalUrl(id: string, approvalUrl: string): void {
+    this.getSubscription(id).approvalUrl = approvalUrl;
     this.persist();
   }
 

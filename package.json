@@ -5,8 +5,12 @@
   "type": "module",
   "scripts": {
     "demo": "tsx scripts/demo-slice.ts",
+    "demo:resume": "tsx scripts/demo-resume.ts",
     "merchant": "tsx scripts/mock-merchant.ts",
+    "test": "npm run test:state && npm run test:adapter && npm run test:acceptance",
     "test:state": "tsx src/domain/state.test.ts",
+    "test:adapter": "tsx src/rails/prava/adapter.test.ts",
+    "test:acceptance": "tsx scripts/acceptance-test.ts",
     "check:isolation": "sh -c 'grep -ri \"prava\" src/ --exclude-dir=rails && exit 1 || echo OK: rail isolation holds'"
   },
   "devDependencies": {

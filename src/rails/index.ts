@@ -44,12 +44,25 @@ export interface RailCapabilities {
 }
 
 export interface PaymentRail {
-  /** Create an authorization. Returns the rail-side authorization ID. */
+  /**
+   * Create an authorization. Some rails do NOT assign the authorization ID
+   * until the user approves (railAuthId comes back null) — callers persist
+   * the approvalUrl, wait for the user, then call waitForActivation() to
+   * resolve the real ID.
+   */
   createAuthorization(terms: SubscriptionTerms): Promise<{
-    railAuthId: string;
+    railAuthId: string | null;
     approvalUrl?: string;      // present when the user must interact
     requiresUserAction: boolean;
   }>;
+
+  /**
+   * Block until the authorization for these terms is approved and active on
+   * the rail, then return the rail-side ID. Only meaningful after
+   * createAuthorization returned requiresUserAction; rails that activate
+   * synchronously return immediately.
+   */
+  waitForActivation(terms: SubscriptionTerms): Promise<{ railAuthId: string }>;
 
   /** Query authorization status. */
   getAuthorization(railAuthId: string): Promise<AuthorizationStatus>;

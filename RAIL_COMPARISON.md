@@ -179,8 +179,9 @@ Options:
 
 Prava skills 仓库中包含 `zepto-prava-skill`,支持通过 MCP 接入 Zepto(印度即时配送),覆盖购物车、支付链接和卡结账全流程。
 
-**观察**:____
-_(能否真的完成一笔沙箱结账?这是"agent 完成交易"能否演示的关键)_
+**观察 ✅ 已实测确认**:CLI(mandate 流程)是 **Live-only**,没有沙箱环境。Sandbox 测试卡**不能**用于 `collect.prava.space` 的真实结账。
+
+> **重要**:当前用测试卡跑 CLI 结账失败,**不能据此归因为地域限制**。失败的真正原因是 Live-only + 测试卡不可用于生产收单端,与卡 BIN 所属地区无关。演示真实交易需要绑定真实卡。
 
 ### 4.2 官方 AI coding skill —— 强烈建议我方跟进 ⭐
 

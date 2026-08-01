@@ -1,14 +1,27 @@
 /**
  * PaymentRail adapter backed by Prava mandates + a merchant checkout.
  *
- * Charge flow on this rail (unlike on-chain, it is two-legged):
- *   1. `prava mandate charge` mints single-use card credentials
- *      (Visa network token + expiry + dynamic CVV) — this does NOT move money
- *   2. we submit those credentials to the merchant's own checkout endpoint,
- *      which is where the actual charge happens
+ * ⚠️ Live-only: the CLI has no sandbox mode — collect.prava.space does not
+ * accept sandbox test cards. Card failures here are NOT regional issues.
+ *
+ * Mandate creation is ASYNCHRONOUS — verified against the real CLI:
+ *   1. `mandate create` returns an approval URL + session id, but NO mandate
+ *      id yet → createAuthorization returns railAuthId: null (never throws
+ *      just because the id is missing)
+ *   2. the user approves via passkey in the browser
+ *   3. `mandate poll --merchant <url> --amount <amt>` blocks until approved
+ *   4. `mandate list --merchant <url> --json` → match status=active +
+ *      merchant URL + approvedAmount + currency + recurringFrequency
+ *      → that row's id is the mandate id (steps 3–4 = waitForActivation)
+ *   5. only then can `mandate charge` run
+ *
+ * Charge flow on this rail is two-legged (unlike on-chain):
+ *   1. `mandate charge` mints single-use credentials (network token +
+ *      expiry + dynamic CVV) — no passkey needed, this does NOT move money
+ *   2. we submit those to the merchant checkout, where the charge happens
  *
  * Known rail quirks handled here (see RAIL_COMPARISON.md):
- *   - `reference` is the idempotency key, BUT Prava clears it after a failed
+ *   - `reference` is the idempotency key, BUT it is cleared after a failed
  *     charge — replaying a failed reference creates a NEW charge. The retry
  *     policy in layer ③ owns that distinction; this adapter just reports
  *     MERCHANT_TIMEOUT (outcome unknown) vs hard failures accurately.
@@ -23,7 +36,11 @@ import type {
   RailErrorCode,
 } from '../index.ts';
 import type { SubscriptionTerms } from '../../domain/terms.ts';
+import { toCents } from '../../domain/money.ts';
+import { submitToMerchantCheckout } from '../checkout.ts';
 import { extract, parseJsonLoose, runPravaCli, type CliResult } from './cli.ts';
+
+const VALID_FREQUENCIES = new Set(['one_time', 'weekly', 'monthly', 'yearly']);
 
 export interface PravaAdapterOptions {
   /** Merchant checkout endpoint credentials are submitted to. */
@@ -33,81 +50,124 @@ export interface PravaAdapterOptions {
   merchantCountry?: string;
   /** How long to wait for the merchant checkout before declaring the outcome unknown. */
   checkoutTimeoutMs?: number;
+  /** How long `mandate poll` may block waiting for the passkey approval. */
+  approvalTimeoutMs?: number;
+  /** Test seam: replaces the real CLI invocation. */
+  cliRunner?: (args: string[], timeoutMs?: number) => Promise<CliResult>;
 }
 
 interface MandateRow {
-  id: string;
-  status?: string;
-  spent?: string;
-  remaining?: string;
-  charge_count?: number;
-  chargeCount?: number;
-  renews_at?: string;
-  renewsAt?: string;
-  merchant_url?: string;
-  merchantUrl?: string;
+  id?: unknown;
+  status?: unknown;
   [k: string]: unknown;
 }
 
 export class PravaAdapter implements PaymentRail {
-  constructor(private readonly opts: PravaAdapterOptions) {}
+  private readonly run: (args: string[], timeoutMs?: number) => Promise<CliResult>;
+
+  constructor(private readonly opts: PravaAdapterOptions) {
+    this.run = opts.cliRunner ?? runPravaCli;
+  }
+
+  private merchantUrlFor(terms: SubscriptionTerms): string {
+    return (
+      this.opts.merchantUrls?.[terms.merchantName] ??
+      `https://${terms.merchantName.toLowerCase().replace(/[^a-z0-9]+/g, '')}.com`
+    );
+  }
 
   async createAuthorization(terms: SubscriptionTerms): Promise<{
-    railAuthId: string;
+    railAuthId: string | null;
     approvalUrl?: string;
     requiresUserAction: boolean;
   }> {
-    const merchantUrl =
-      this.opts.merchantUrls?.[terms.merchantName] ??
-      `https://${terms.merchantName.toLowerCase().replace(/[^a-z0-9]+/g, '')}.com`;
+    if (!VALID_FREQUENCIES.has(terms.periodType)) {
+      throw new Error(`unsupported period type "${terms.periodType}" for this rail`);
+    }
 
+    // frequency + scope go first — a mandate silently created as one_time
+    // (7-day validity) instead of recurring breaks the whole subscription
     const args = [
       'mandate', 'create',
+      '--frequency', terms.periodType,
+      '--scope', 'listed',
       '--merchant-name', terms.merchantName,
-      '--merchant-url', merchantUrl,
+      '--merchant-url', this.merchantUrlFor(terms),
       '--merchant-country', this.opts.merchantCountry ?? 'US',
       '--amount', terms.amountPerPeriod,
       '--currency', terms.currency,
-      '--frequency', terms.periodType,
-      '--scope', 'listed',
       '-y',
     ];
     // NOTE: terms.maxPeriods / maxTotalAmount / endAt are deliberately NOT
     // sent — the rail either lacks the field or treats it as advisory.
     // Layer ③ enforces all three.
 
-    const res = await runPravaCli(args, 120_000);
+    const res = await this.run(args, 120_000);
     if (res.code !== 0) {
       throw new Error(`rail mandate creation failed (exit ${res.code}): ${res.stderr || res.stdout}`);
     }
 
+    // The mandate id usually does NOT exist yet at this point — it is only
+    // assigned after the user's passkey approval. Missing id is the normal
+    // pending_approval case, never an error.
     const json = parseJsonLoose(res.stdout) as MandateRow | null;
     const railAuthId =
-      (json && typeof json.id === 'string' && json.id) ||
+      (json && typeof json.id === 'string' && /^mnd_/.test(json.id) && json.id) ||
       extract(res, /\b(mnd_[A-Za-z0-9_-]+)\b/) ||
-      extract(res, /mandate[^\n]*?\bid[:=\s]+([A-Za-z0-9_-]{8,})/i);
-    if (!railAuthId) {
-      throw new Error(`could not find mandate id in rail CLI output:\n${res.stdout}`);
-    }
+      null;
 
-    const approvalUrl = extract(res, /(https?:\/\/\S*(?:approve|link|passkey|mandate)\S*)/i)
-      ?? extract(res, /(https?:\/\/pay\.[^\s"']+)/i)
-      ?? undefined;
+    const approvalUrl =
+      (json && typeof json.approval_url === 'string' && json.approval_url) ||
+      (json && typeof json.approvalUrl === 'string' && json.approvalUrl) ||
+      extract(res, /(https?:\/\/\S*(?:approve|link|passkey|mandate)\S*)/i) ||
+      extract(res, /(https?:\/\/pay\.[^\s"']+)/i) ||
+      undefined;
 
     return { railAuthId, approvalUrl, requiresUserAction: true };
   }
 
-  async getAuthorization(railAuthId: string): Promise<AuthorizationStatus> {
-    const res = await runPravaCli(['mandate', 'list', '--json']);
+  /**
+   * Post-approval resolution: block on `mandate poll`, then find our mandate
+   * in `mandate list --json` by matching the terms.
+   */
+  async waitForActivation(terms: SubscriptionTerms): Promise<{ railAuthId: string }> {
+    const merchantUrl = this.merchantUrlFor(terms);
+
+    const poll = await this.run(
+      ['mandate', 'poll', '--merchant', merchantUrl, '--amount', terms.amountPerPeriod],
+      this.opts.approvalTimeoutMs ?? 10 * 60_000,
+    );
+    if (poll.code !== 0) {
+      throw new Error(`rail mandate poll failed (exit ${poll.code}): ${poll.stderr || poll.stdout}`);
+    }
+
+    const rows = await this.listMandates(['--merchant', merchantUrl]);
+    const matches = rows.filter((row) => matchesTerms(row, terms, merchantUrl));
+    const match = matches[matches.length - 1]; // newest wins if several match
+    if (!match || typeof match.id !== 'string') {
+      throw new Error(
+        `no active mandate matching terms (${terms.amountPerPeriod} ${terms.currency} ${terms.periodType} @ ${merchantUrl}) ` +
+        `in rail list output: ${JSON.stringify(rows).slice(0, 800)}`,
+      );
+    }
+    return { railAuthId: match.id };
+  }
+
+  private async listMandates(filterArgs: string[] = []): Promise<MandateRow[]> {
+    const res = await this.run(['mandate', 'list', ...filterArgs, '--json']);
     if (res.code !== 0) {
       throw new Error(`rail mandate list failed (exit ${res.code}): ${res.stderr || res.stdout}`);
     }
     const parsed = parseJsonLoose(res.stdout);
-    const rows: MandateRow[] = Array.isArray(parsed)
-      ? (parsed as MandateRow[])
-      : parsed && Array.isArray((parsed as { mandates?: MandateRow[] }).mandates)
-        ? (parsed as { mandates: MandateRow[] }).mandates
-        : [];
+    if (Array.isArray(parsed)) return parsed as MandateRow[];
+    if (parsed && Array.isArray((parsed as { mandates?: MandateRow[] }).mandates)) {
+      return (parsed as { mandates: MandateRow[] }).mandates;
+    }
+    return [];
+  }
+
+  async getAuthorization(railAuthId: string): Promise<AuthorizationStatus> {
+    const rows = await this.listMandates();
     const row = rows.find((r) => r.id === railAuthId);
     if (!row) {
       // absent from list — most likely still pending approval or already gone
@@ -122,8 +182,8 @@ export class PravaAdapter implements PaymentRail {
   }
 
   async charge(params: { railAuthId: string; amount: string; reference: string }): Promise<ChargeResult> {
-    // leg 1 — mint single-use credentials against the mandate
-    const res = await runPravaCli([
+    // leg 1 — mint single-use credentials against the mandate (no passkey)
+    const res = await this.run([
       'mandate', 'charge',
       '--mandate-id', params.railAuthId,
       '--amount', params.amount,
@@ -133,12 +193,11 @@ export class PravaAdapter implements PaymentRail {
     ], 120_000);
 
     if (res.code !== 0) {
-      const errorCode = mapChargeError(res);
       return {
         ok: false,
         transactionId: null,
         chargedAmount: null,
-        errorCode,
+        errorCode: mapChargeError(res),
         errorMessage: (res.stderr || res.stdout).trim().slice(0, 500) || 'credential issuance failed',
         deduplicated: isDeduplicated(res),
       };
@@ -157,68 +216,16 @@ export class PravaAdapter implements PaymentRail {
     }
 
     // leg 2 — the actual charge happens at the merchant checkout
-    return this.submitToMerchant(creds, params);
-  }
-
-  private async submitToMerchant(
-    creds: { token: string; cvv: string; expiryMonth: string; expiryYear: string },
-    params: { amount: string; reference: string },
-  ): Promise<ChargeResult> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.opts.checkoutTimeoutMs ?? 20_000);
-    try {
-      const resp = await fetch(this.opts.checkoutUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          cardNumber: creds.token,
-          cvv: creds.cvv,
-          expiryMonth: creds.expiryMonth,
-          expiryYear: creds.expiryYear,
-          amount: params.amount,
-          currency: 'USD',
-          orderRef: params.reference,
-        }),
-      });
-      const body = (await resp.json().catch(() => ({}))) as { status?: string; orderId?: string; reason?: string };
-
-      if (resp.ok && body.status === 'paid') {
-        return {
-          ok: true,
-          transactionId: body.orderId ?? null,
-          chargedAmount: params.amount,
-          errorCode: null,
-          errorMessage: null,
-          deduplicated: false,
-        };
-      }
-      return {
-        ok: false,
-        transactionId: null,
-        chargedAmount: null,
-        errorCode: 'MERCHANT_DECLINED',
-        errorMessage: body.reason ?? `merchant checkout returned HTTP ${resp.status}`,
-        deduplicated: false,
-      };
-    } catch {
-      // aborted or network error — the outcome is UNKNOWN, not failed:
-      // credentials were already minted and may have been consumed
-      return {
-        ok: false,
-        transactionId: null,
-        chargedAmount: null,
-        errorCode: 'MERCHANT_TIMEOUT',
-        errorMessage: 'merchant checkout did not answer in time; outcome unknown',
-        deduplicated: false,
-      };
-    } finally {
-      clearTimeout(timer);
-    }
+    return submitToMerchantCheckout(
+      this.opts.checkoutUrl,
+      creds,
+      { amount: params.amount, currency: 'USD', reference: params.reference },
+      this.opts.checkoutTimeoutMs ?? 20_000,
+    );
   }
 
   async cancelAuthorization(railAuthId: string): Promise<{ ok: boolean }> {
-    const res = await runPravaCli(['mandate', 'cancel', '--mandate-id', railAuthId, '-y']);
+    const res = await this.run(['mandate', 'cancel', '--mandate-id', railAuthId, '-y']);
     return { ok: res.code === 0 };
   }
 
@@ -231,6 +238,38 @@ export class PravaAdapter implements PaymentRail {
       minAmount: null,            // undocumented; to be measured
     };
   }
+}
+
+/**
+ * Does a `mandate list` row correspond to these terms? Strict on every field
+ * the row actually carries; a field the CLI omits cannot disqualify a row.
+ */
+function matchesTerms(row: MandateRow, terms: SubscriptionTerms, merchantUrl: string): boolean {
+  if (mapMandateStatus(String(row.status ?? '')) !== 'active') return false;
+
+  const rowMerchant = firstString(row as Record<string, unknown>, ['merchant_url', 'merchantUrl', 'merchant']);
+  if (rowMerchant && normalizeUrl(rowMerchant) !== normalizeUrl(merchantUrl)) return false;
+
+  const rowAmount = firstString(row as Record<string, unknown>, ['approved_amount', 'approvedAmount', 'amount']);
+  if (rowAmount) {
+    try {
+      if (toCents(rowAmount) !== toCents(terms.amountPerPeriod)) return false;
+    } catch {
+      return false;
+    }
+  }
+
+  const rowCurrency = firstString(row as Record<string, unknown>, ['currency']);
+  if (rowCurrency && rowCurrency.toUpperCase() !== terms.currency.toUpperCase()) return false;
+
+  const rowFrequency = firstString(row as Record<string, unknown>, ['recurring_frequency', 'recurringFrequency', 'frequency']);
+  if (rowFrequency && rowFrequency.toLowerCase() !== terms.periodType) return false;
+
+  return true;
+}
+
+function normalizeUrl(url: string): string {
+  return url.toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
 }
 
 /** Map rail-native mandate status text onto the rail-agnostic enum. */
@@ -275,7 +314,7 @@ function extractCredentials(res: CliResult): { token: string; cvv: string; expir
     const expiry = firstString(json, ['expiry', 'expires']);
     if (token && cvv) {
       const [m, y] = expiry?.includes('/') ? expiry.split('/') : [expM, expY];
-      if (m && y) return { token, cvv, expiryMonth: m, expiryYear: y };
+      if (m && y) return { token, cvv, expiryMonth: m.trim(), expiryYear: y.trim() };
     }
   }
   const token = extract(res, /(?:token|card)[^\d]{0,20}(\d{16})/i);
