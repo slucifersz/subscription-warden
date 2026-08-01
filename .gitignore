@@ -1,0 +1,17 @@
+# secrets — must never enter git (repo will be open-sourced)
+.env
+.env.*
+!.env.example
+*.local
+
+# dependencies / build
+node_modules/
+dist/
+.next/
+
+# runtime data (ledger store, logs)
+data/
+*.log
+
+# misc
+.DS_Store
