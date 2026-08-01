@@ -1,0 +1,17 @@
+{
+  "name": "subscription-warden",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "demo": "tsx scripts/demo-slice.ts",
+    "merchant": "tsx scripts/mock-merchant.ts",
+    "test:state": "tsx src/domain/state.test.ts",
+    "check:isolation": "sh -c 'grep -ri \"prava\" src/ --exclude-dir=rails && exit 1 || echo OK: rail isolation holds'"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
