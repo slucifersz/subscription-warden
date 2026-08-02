@@ -14,6 +14,36 @@ export function checkoutUrlFor(port: number): string {
 }
 
 /**
+ * Create the rail authorization for a pending subscription and persist its
+ * ids. If the rail fails to create the authorization, the subscription is
+ * moved to `cancelled` instead of being left as a dangling, unrecoverable
+ * pending (no session id, no approval URL → impossible to resume). The
+ * original error is re-thrown so the caller can report it.
+ */
+export async function authorizeSubscription(
+  store: Store,
+  rail: PaymentRail,
+  subscriptionId: string,
+  log: (m: string) => void = () => {},
+): Promise<{ railAuthId: string | null; approvalUrl?: string; sessionId?: string; requiresUserAction: boolean }> {
+  const sub = store.getSubscription(subscriptionId);
+  let auth: Awaited<ReturnType<PaymentRail['createAuthorization']>>;
+  try {
+    auth = await rail.createAuthorization(sub.terms);
+  } catch (err) {
+    // roll the pending subscription back to a clean terminal state so it is
+    // never mistaken for something the user can resume.
+    store.applyEvent(subscriptionId, 'cancel');
+    log(`authorization creation failed → subscription cancelled (no dangling pending): ${(err as Error).message}`);
+    throw err;
+  }
+  if (auth.railAuthId) store.setRailAuthId(subscriptionId, auth.railAuthId);
+  if (auth.approvalUrl) store.setApprovalUrl(subscriptionId, auth.approvalUrl);
+  if (auth.sessionId) store.setSessionId(subscriptionId, auth.sessionId);
+  return auth;
+}
+
+/**
  * Bring a subscription from pending to active. For rails that require user
  * action this blocks on the rail's approval polling (the user has already
  * been shown the approval URL).
