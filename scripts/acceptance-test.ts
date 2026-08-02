@@ -14,7 +14,8 @@ import { randomUUID } from 'node:crypto';
 import { createRail } from '../src/rails/factory.ts';
 import { Store } from '../src/ledger/store.ts';
 import type { SubscriptionTerms } from '../src/domain/terms.ts';
-import { ensureActive, runChargeCycle, spawnMockMerchant } from './flow.ts';
+import type { PaymentRail } from '../src/rails/index.ts';
+import { authorizeSubscription, ensureActive, runChargeCycle, spawnMockMerchant } from './flow.ts';
 
 const PORT = 4244;
 const STORE_FILE = new URL('../data/acceptance-store.json', import.meta.url).pathname;
@@ -124,6 +125,35 @@ console.log('\n== #6 pending persistence + resume ==');
   check(store2.getSubscription(id).railAuthId !== null, 'resume: rail auth id resolved');
   const rec = await runChargeCycle(store2, rail, id, CYCLE_OPTS);
   check(rec?.status === 'success', 'resume: charge settled as success');
+}
+
+// ---- #7: a failed authorization must NOT leave a dangling pending ----
+console.log('\n== #7 authorization-failure rollback ==');
+{
+  const terms = makeTerms('3.00');
+  const id = terms.subscriptionId;
+  store.createSubscription(terms, 'mock');
+
+  // a rail whose authorization creation always fails (e.g. session HTTP 500)
+  const failingRail: PaymentRail = {
+    async createAuthorization() { throw new Error('session creation failed (HTTP 500)'); },
+    async waitForActivation() { throw new Error('unused'); },
+    async getAuthorization() { return { status: 'pending', spent: '0.00', chargeCount: 0, renewsAt: null }; },
+    async charge() { throw new Error('unused'); },
+    async cancelAuthorization() { return { ok: false }; },
+    capabilities() { return { nativeRecurring: true, enforcesMaxTotal: false, enforcesMaxCharges: false, fundsReserved: false, minAmount: null }; },
+  };
+
+  let threw = false;
+  try {
+    await authorizeSubscription(store, failingRail, id);
+  } catch {
+    threw = true;
+  }
+  check(threw, 'authorization creation error propagates to the caller');
+  check(store.getSubscription(id).state === 'cancelled', 'failed authorization → subscription cancelled (not a dangling pending)');
+  check(store.getSubscription(id).railAuthId === null, 'no rail auth id persisted on failure');
+  check(store.getSubscription(id).sessionId === null, 'no session id persisted on failure');
 }
 
 merchant.kill();

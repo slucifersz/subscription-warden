@@ -12,6 +12,24 @@ the official docs pages directly (URLs cited). Nothing here was guessed from mem
 
 ---
 
+## Status (this round)
+
+**Verified against the real Prava Sandbox:**
+- Real Prava Sandbox authentication was verified.
+- Real recurring authorization session creation was verified.
+- The hosted authorization flow was successfully launched.
+
+**Implemented in this codebase:**
+- Pending-state persistence and asynchronous resume orchestration are implemented.
+- Mandate resolution and credential flows are contract-tested.
+- The deterministic rail validates the full subscription lifecycle reproducibly.
+
+**Not claimed:** mandate activation, credential issuance, a completed Prava charge, a real merchant
+receiving funds, or any real money movement. The steps beyond session creation are exercised by
+contract tests only, not against the live service.
+
+---
+
 ## 1. Is the sandbox real and open?
 
 **Yes — self-serve, no waitlist.** "Sandbox is self-serve: start building immediately."
@@ -183,19 +201,22 @@ interface. It maps 1:1 onto the verified endpoints:
 - **Vendor types never leak.** The adapter returns only `PaymentRail`/`RailErrorCode` types. The
   agent/warden/domain/ledger/scheduler are unchanged and unaware of it (guarded by the portability
   test and `check:isolation`).
-- **Secrets are never logged.** API key, card token, dynamic CVV, cryptogram and passkey are never
-  written to logs or the decision log.
+- **Secrets are never logged.** API key, card token, dynamic CVV, cryptogram and session credentials
+  are never written to logs or the decision log.
+- **No dangling pending on failure.** If session creation fails, the pending subscription is rolled
+  back to `cancelled` rather than left in an unrecoverable `pending` state with no session id or
+  approval URL. Covered by an acceptance regression test (`authorization-failure rollback`).
 
 ### Real vs Mock boundary
 
-| Real (when the user runs it with a key) | Mock |
+| Real | Mock |
 |---|---|
 | Agent decision, Warden enforcement, Scheduler, Ledger | Merchant **acquirer / processor** (`scripts/mock-merchant.ts`) |
-| Prava **sandbox** authorization (`POST /v1/sessions`) | — |
-| Prava **sandbox** mandate charge / credential (`POST /v1/mandates/{id}/charge`) | — |
+| Prava **sandbox** authentication + session creation (`POST /v1/sessions`) — verified | — |
+| Prava **sandbox** mandate resolution / charge (`GET /v1/mandates`, `POST /v1/mandates/{id}/charge`) — contract-tested | — |
 
-No real bank card, no real funds movement: the sandbox mints test credentials which are submitted
-to our Mock Merchant, which decides paid/declined.
+The merchant acquirer/processor is always mocked. No real bank card and no real funds movement are
+involved. Mandate activation, credential issuance and a completed charge are **not** claimed.
 
 ### Rail modes
 
@@ -210,27 +231,31 @@ to our Mock Merchant, which decides paid/declined.
 - `npm run test:prava-sandbox` — offline stub tests (no network).
 - `npm run demo:prava-sandbox` — creates a **real** sandbox session *only if* `RAIL_SANDBOX_SECRET_KEY`
   is set; otherwise prints the blocker and exits without any network call.
-- `npm run demo:prava-sandbox:resume -- --subscription <id>` — after the human passkey approval,
+- `npm run demo:prava-sandbox:resume -- --subscription <id>` — after the authorization is approved,
   resolves the mandate, charges, settles at the Mock Merchant, updates the ledger.
 
 ---
 
-## BLOCKED BY (a fully unattended sandbox run is not possible from CI)
+## What was verified, and what a real end-to-end run still needs
 
-The sandbox is **documented and closed-loop-capable**, and the adapter is fully implemented and
-unit-tested offline. Actually executing a **real** sandbox charge requires manual, human, and
-account steps that this environment cannot perform and that must not be faked:
+**Verified this round (against `https://sandbox.api.prava.space`):** sandbox authentication, recurring
+authorization session creation (`POST /v1/sessions` with `mandate_setup`), and launching the hosted
+authorization flow. The adapter is implemented and its mandate-resolution and credential paths are
+contract-tested offline.
 
-1. **BLOCKED BY: sandbox secret key.** No `sk_test_` key is provisioned. A user must sign up at
-   `dashboard.prava.space`, create sandbox keys, and export `RAIL_SANDBOX_SECRET_KEY`. Until then
-   `demo:prava-sandbox` refuses to make any call.
-2. **BLOCKED BY: real passkey (WebAuthn).** Sandbox approval requires a genuine biometric/security-key
-   gesture in the browser. It cannot be automated or bypassed — this is the manual step in the demo.
-3. **BLOCKED BY: authorizing test card (possibly).** The docs publish card numbers, but the skills
-   repo says cards may be issued by Prava at onboarding. If the published numbers do not authorize,
-   the user must request sandbox cards.
-4. **No mandate-level REST report-status** was found; reporting the acquiring outcome back to Prava
-   on the mandate path is left as best-effort (our Mock Merchant is the acquirer of record).
+**A real end-to-end settlement additionally requires operator/manual steps** (by design — these are
+not automatable and are never faked):
 
-**We did NOT:** call Prava Live, create any `collect.prava.space` / sandbox session, fabricate any
-endpoint or success result, or hardcode any credential. All automated tests run against a stub.
+1. **Sandbox secret key.** An operator signs up at `dashboard.prava.space`, creates sandbox keys, and
+   exports `RAIL_SANDBOX_SECRET_KEY`. Without it, `demo:prava-sandbox` makes no call at all.
+2. **Manual authorization step.** The hosted authorization is completed interactively by a person; it
+   cannot be automated. This is the manual step between `demo:prava-sandbox` and its `:resume`.
+3. **Sandbox test card.** Use the numbers from the official Test Cards page; the skills repo notes
+   cards may alternatively be issued by Prava at onboarding.
+4. **Mandate-path outcome reporting.** No mandate-level REST report-status endpoint is documented, so
+   relaying the acquiring outcome back to Prava is best-effort; our Mock Merchant is the acquirer of
+   record for the demo.
+
+**We did NOT:** call Prava Live, claim mandate activation, credential issuance, a completed charge, a
+real merchant receiving funds, or any real money movement; fabricate any endpoint or success result;
+or hardcode any credential. All automated tests run against a stub, against no host at all.

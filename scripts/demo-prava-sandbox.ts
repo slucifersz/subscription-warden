@@ -19,7 +19,7 @@ import { createRenewalAgent } from '../src/agent/index.ts';
 import { Warden } from '../src/warden/warden.ts';
 import { Store } from '../src/ledger/store.ts';
 import type { SubscriptionTerms } from '../src/domain/terms.ts';
-import { DEFAULT_CHECKOUT_PORT, checkoutUrlFor, printDecisions } from './flow.ts';
+import { DEFAULT_CHECKOUT_PORT, authorizeSubscription, checkoutUrlFor, printDecisions } from './flow.ts';
 
 const STORE_FILE = new URL('../data/store.json', import.meta.url).pathname;
 const MERCHANT_NAME = 'StreamFlix Demo';
@@ -70,16 +70,22 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
-  // 2. create the REAL sandbox authorization (mandate-setup session)
+  // 2. create the REAL sandbox authorization (mandate-setup session).
+  //    On failure the subscription is rolled back (cancelled), never left as a
+  //    dangling pending that cannot be resumed.
   const rail = createRail('prava-sandbox', {
     checkoutUrl: checkoutUrlFor(DEFAULT_CHECKOUT_PORT),
     checkoutTimeoutMs: 20_000,
     sandboxSecretKey: secretKey,
   });
-  const auth = await rail.createAuthorization(terms);
-  if (auth.railAuthId) store.setRailAuthId(terms.subscriptionId, auth.railAuthId);
-  if (auth.approvalUrl) store.setApprovalUrl(terms.subscriptionId, auth.approvalUrl);
-  if (auth.sessionId) store.setSessionId(terms.subscriptionId, auth.sessionId);
+  let auth;
+  try {
+    auth = await authorizeSubscription(store, rail, terms.subscriptionId, (m) => console.log(`[sandbox] ${m}`));
+  } catch (err) {
+    console.error(`[sandbox] ERROR: could not create the sandbox authorization: ${(err as Error).message}`);
+    console.log(`[sandbox] subscription ${terms.subscriptionId} was cancelled — no unrecoverable pending was left behind.`);
+    process.exit(1);
+  }
 
   console.log(`\n[sandbox] approval required. Open this in your browser and approve with a TEST card:`);
   console.log(`\n    ${auth.approvalUrl ?? '(no approval URL returned)'}\n`);
