@@ -276,4 +276,4 @@ scripts/          demo, demo:renegotiate, demo:resume, demo:prava-sandbox(+:resu
 docs/             PRAVA_SANDBOX_IMPLEMENTATION.md (verified endpoints + BLOCKED BY)
 ```
 
-Design notes and the rail capability comparison live in [`SPEC.md`](SPEC.md) and [`RAIL_COMPARISON.md`](RAIL_COMPARISON.md).
+Design notes live in [`SPEC.md`](SPEC.md).

@@ -20,7 +20,7 @@
  *      expiry + dynamic CVV) — no passkey needed, this does NOT move money
  *   2. we submit those to the merchant checkout, where the charge happens
  *
- * Known rail quirks handled here (see RAIL_COMPARISON.md):
+ * Known rail quirks handled here:
  *   - `reference` is the idempotency key, BUT it is cleared after a failed
  *     charge — replaying a failed reference creates a NEW charge. The retry
  *     policy in layer ③ owns that distinction; this adapter just reports
