@@ -97,7 +97,9 @@ The **Warden** then turns that recommendation into safe action. Regardless of wh
 
 A `renew` that would breach any boundary is **vetoed** by the Warden — the agent cannot authorize an over-limit charge. Only an approved `renew` lets the scheduler proceed to charge.
 
-**Default agent is the offline `DeterministicPolicyAgent`** — same facts always produce the same decision, no network, fully reproducible. An **OpenAI-backed agent is opt-in** (`RENEWAL_AGENT=openai` + `OPENAI_API_KEY`) and is **never** used by tests or demos.
+**Default agent is the offline `DeterministicPolicyAgent`** — same facts always produce the same decision, no network, fully reproducible. Every test and every default demo uses it.
+
+An **OpenAI-backed agent is opt-in** (`RENEWAL_AGENT=openai` + `OPENAI_API_KEY`, or the dedicated `npm run demo:openai` path). It receives the same rail-agnostic facts, and its answer is constrained to the decision enum — anything outside it, malformed output, or a failed model call all fall back to **`escalate`**, never to an implicit charge. That parsing-and-fallback contract is covered by an **offline contract test** (`src/agent/openai.test.ts`, injected `fetch`, no network, no key needed). The Warden's boundary checks apply to the model's decision exactly as they do to the policy agent's, so the model cannot authorize an over-limit charge either.
 
 ### Agent decision log
 Every decision is written to an auditable log with its **reason and the input facts** — so a human can see *why* the agent chose as it did. The log is scrubbed before persistence: any field that looks like a card / token / CVV / passkey / key is redacted, while the legitimate authorization facts (amounts, merchant, counts) are kept.
@@ -158,21 +160,24 @@ npm run demo:renegotiate     # merchant raises the price → agent RENEGOTIATE �
 DEMO_AMOUNT=1.13 npm run demo  # force a declined period
 DEMO_AMOUNT=1.99 npm run demo  # force a timeout (unknown-outcome) period
 
+OPENAI_API_KEY=sk-... npm run demo:openai   # same loop, but an OpenAI model makes the decision (mock rail)
+
 npm run demo:prava-sandbox   # create a REAL sandbox authorization — only if RAIL_SANDBOX_SECRET_KEY is set
 npm run demo:prava-sandbox:resume -- --subscription <id>   # after approval: charge + settle
 
 npm run test                 # state + agent + portability + adapter + sandbox + acceptance
-npm run test:agent           # policy decisions, decision-log redaction, portability (no network)
+npm run test:agent           # policy decisions, OpenAI-agent contract, decision-log redaction, portability (no network)
 npm run test:prava-sandbox   # sandbox adapter against a stub REST client (no network)
 npm run check:isolation      # asserts no vendor name leaks outside the rail adapter
 ```
 
 `npm run demo` prints the agent's renewal decision, the Warden approving it, the scheduler picking up period 0, the merchant outcome, the decision log, and the final ledger record.
 
-### The two agent demos
+### The agent demos
 
 - **`npm run demo`** — a 1.00 USD quote matches the 1.00 USD authorization. The agent decides **RENEW**, the Warden approves, the scheduler charges, the Mock Merchant pays, the ledger records `success`.
 - **`npm run demo:renegotiate`** — the merchant raises the price to 1.20 USD against a 1.00 USD authorization. The agent decides **RENEGOTIATE**, the Warden creates **no charge job**, and the rail/merchant are contacted **zero times** (asserted in the run).
+- **`npm run demo:openai`** — the same loop as `npm run demo` on the Mock Rail, with layer ① swapped for the OpenAI-backed agent, so the decision comes from a model instead of the policy. Needs `OPENAI_API_KEY` (optionally `OPENAI_MODEL`); without a key it prints how to set one and exits cleanly without making any request. The model still sees only `RenewalFacts` — no card, token, CVV, passkey or key exists in that type — and the Warden's boundary checks still gate the charge.
 
 ### The three scenarios
 
@@ -239,7 +244,7 @@ Subscription Warden integrates Prava behind the rail-agnostic interface via two 
 
 ## Current limitations
 
-- The **agent (①)** makes renewal *decisions*, but the **terms themselves are still hardcoded** in the demo — turning a natural-language request into `SubscriptionTerms` is future work. The default agent is a deterministic policy; the OpenAI agent is opt-in and untested against the live API here.
+- The **agent (①)** makes renewal *decisions*, but the **terms themselves are still hardcoded** in the demo — turning a natural-language request into `SubscriptionTerms` is future work. The default agent is a deterministic policy; the OpenAI agent is opt-in, has a runnable demo path (`npm run demo:openai`) and offline contract tests, but was **not** run against the live OpenAI API in this submission.
 - **Renegotiation stops at the decision.** The agent flags `renegotiate`; actually minting a new authorization version is not yet wired end-to-end.
 - **No UI** yet — the flow runs from the CLI. (`app/` is reserved.)
 - **Single user, single currency (USD)**, JSON-file persistence — deliberate 48h scoping, not production storage.
@@ -271,7 +276,7 @@ src/
     mock/           Mock Rail
     prava/          Prava CLI adapter — Live (vendor name allowed here)
     prava-sandbox/  Prava Sandbox REST adapter (vendor name allowed here)
-scripts/          demo, demo:renegotiate, demo:resume, demo:prava-sandbox(+:resume),
+scripts/          demo, demo:renegotiate, demo:openai, demo:resume, demo:prava-sandbox(+:resume),
                   mock-merchant, acceptance + portability tests
 docs/             PRAVA_SANDBOX_IMPLEMENTATION.md (verified endpoints + BLOCKED BY)
 ```

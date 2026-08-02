@@ -1,9 +1,12 @@
 /**
  * Optional OpenAI-backed renewal agent.
  *
- * This is NEVER the default and is NEVER exercised by tests or demos (which
- * use the DeterministicPolicyAgent). It is only constructed when the operator
- * explicitly selects RENEWAL_AGENT=openai and provides OPENAI_API_KEY.
+ * This is NEVER the default — the DeterministicPolicyAgent is. It is only
+ * constructed when the operator opts in: RENEWAL_AGENT=openai (+ OPENAI_API_KEY)
+ * or the dedicated `npm run demo:openai` path.
+ *
+ * Its parsing and fail-safe contract is covered offline by openai.test.ts,
+ * which injects `fetchImpl` — no test ever makes a real model call.
  *
  * It still only ever sees rail-agnostic facts — no card/token/CVV/passkey/key
  * is present in RenewalFacts, so none can be sent to the model. The model's
