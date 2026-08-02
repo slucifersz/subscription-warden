@@ -1,7 +1,11 @@
 /**
- * Selects the renewal agent. DEFAULT is the offline deterministic policy;
- * OpenAI is opt-in via RENEWAL_AGENT=openai (+ OPENAI_API_KEY) and is never
- * used by tests or demos.
+ * Selects the renewal agent. DEFAULT is the offline deterministic policy —
+ * every test and every default demo uses it.
+ *
+ * OpenAI is opt-in: RENEWAL_AGENT=openai (+ OPENAI_API_KEY) here, or the
+ * dedicated `npm run demo:openai` path, which constructs the agent directly.
+ * Its parsing and fail-safe behaviour is covered offline by openai.test.ts
+ * (injected fetch, no network) — no test ever makes a real model call.
  */
 import type { RenewalAgent } from './types.ts';
 import { DeterministicPolicyAgent } from './policy.ts';
